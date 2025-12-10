@@ -1,0 +1,7 @@
+model:
+  latent z ~ Bernoulli(0.5)
+  latent y ~ Normal(z, 1.0)
+  observe x ~ Normal(y, 1.0) = 3.0
+guide:
+  latent z ~ Bernoulli(p_z)
+  latent y ~ Normal(my, sy)

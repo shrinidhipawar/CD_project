@@ -1,0 +1,1673 @@
+==========================================
+FILE: adev_ir.py
+==========================================
+from dataclasses import dataclass
+from typing import List, Union, Any
+
+# Re-using AST IR for pure expressions
+from ast_ir import Expr
+
+# --- ADEV Calculus Terms ---
+
+class Term:
+    pass
+
+@dataclass
+class Ret(Term):
+    expr: Expr
+
+@dataclass
+class Bind(Term):
+    op: Term
+    name: str # The variable name to bind the result to
+    body: Term 
+
+@dataclass
+class Sample(Term):
+    dist_type: str
+    args: List[Expr]
+    site_name: str 
+
+@dataclass
+class Expectation(Term):
+    body: Term
+
+@dataclass
+class Map(Term):
+    # Represents a map/trace data structure construction
+    data: Dict[str, Any]
+
+@dataclass
+class Project(Term):
+    # Project info from trace/map
+    expr: Expr
+    field: str
+
+@dataclass
+class Score(Term):
+    expr: Expr
+
+@dataclass
+class Let(Term):
+    name: str
+    expr: Expr
+    body: Term
+
+
+@dataclass
+class Prim(Term):
+    op: str
+    args: List[Expr]
+
+# --- ADEV Ops for Gradient Logic ---
+
+@dataclass
+class AdevReparam(Term):
+    # Represents the reparameterization gradient step
+    # x = mu + sigma*eps
+    dist_type: str
+    args: List[Expr]
+    site_name: str
+
+@dataclass
+class AdevScore(Term):
+    # Represents the score function gradient step
+    # Returns (val, 0) but emits score term
+    dist_type: str
+    args: List[Expr]
+    site_name: str
+
+
+
+==========================================
+FILE: ast_ir.py
+==========================================
+import math
+import operator
+from dataclasses import dataclass
+from typing import Any, Dict, Union
+
+# Define the supported operators
+OPS = {
+    '+': operator.add,
+    '-': operator.sub,
+    '*': operator.mul,
+    '/': operator.truediv,
+    '>': operator.gt,
+    '<': operator.lt,
+    '>=': operator.ge,
+    '<=': operator.le,
+}
+
+UNARY_OPS = {
+    '-': operator.neg,
+}
+
+import autodiff
+
+def polymorphic_sqrt(x):
+    if isinstance(x, autodiff.Var):
+        return autodiff.sqrt(x)
+    return math.sqrt(x)
+
+def polymorphic_exp(x):
+    if isinstance(x, autodiff.Var):
+        return autodiff.exp(x)
+    return math.exp(x)
+
+def polymorphic_log(x):
+    if isinstance(x, autodiff.Var):
+        return autodiff.log(x)
+    return math.log(x)
+
+FUNCS = {
+    'sqrt': polymorphic_sqrt,
+    'exp': polymorphic_exp,
+    'log': polymorphic_log,
+}
+
+class Expr:
+    pass
+
+@dataclass
+class Literal(Expr):
+    value: float
+
+@dataclass
+class Var(Expr):
+    name: str
+
+@dataclass
+class BinOp(Expr):
+    op: str
+    left: Expr
+    right: Expr
+
+@dataclass
+class UnaryOp(Expr):
+    op: str
+    expr: Expr
+
+@dataclass
+class Call(Expr):
+    func: str
+    args: list[Expr]
+
+def eval_expr(expr: Expr, env: Dict[str, float]) -> float:
+    if isinstance(expr, Literal):
+        return expr.value
+    elif isinstance(expr, Var):
+        if expr.name not in env:
+            raise ValueError(f"Variable '{expr.name}' not found in environment.")
+        return env[expr.name]
+    elif isinstance(expr, BinOp):
+        left_val = eval_expr(expr.left, env)
+        right_val = eval_expr(expr.right, env)
+        if expr.op not in OPS:
+            raise ValueError(f"Unknown binary operator: {expr.op}")
+        return OPS[expr.op](left_val, right_val)
+    elif isinstance(expr, UnaryOp):
+        val = eval_expr(expr.expr, env)
+        if expr.op not in UNARY_OPS:
+            raise ValueError(f"Unknown unary operator: {expr.op}")
+        return UNARY_OPS[expr.op](val)
+    elif isinstance(expr, Call):
+        if expr.func not in FUNCS:
+            raise ValueError(f"Unknown function: {expr.func}")
+        args_val = [eval_expr(arg, env) for arg in expr.args]
+        return FUNCS[expr.func](*args_val)
+    else:
+        raise TypeError(f"Unknown expression type: {type(expr)}")
+
+
+
+==========================================
+FILE: autodiff.py
+==========================================
+import math
+
+# Global TAPE for Reverse Mode AD
+TAPE = []
+
+def reset_tape():
+    global TAPE
+    TAPE = []
+
+class Var:
+    def __init__(self, val, parents=None, grad_fn=None, name=None):
+        self.val = val
+        self.grad = 0.0
+        self.parents = parents if parents is not None else []
+        self.grad_fn = grad_fn # Function that updates gradients of parents given self.grad
+        self.name = name
+        
+        # If this is an operation result (has parents), record it on tape
+        if parents:
+            TAPE.append(self)
+
+    def __repr__(self):
+        return f"Var(val={self.val}, name={self.name}, grad={self.grad})"
+
+    def backward(self, grad=1.0):
+        self.grad += grad
+        # Process global tape in reverse
+        for node in reversed(TAPE):
+            if node.grad_fn:
+                node.grad_fn(node.grad)
+
+    # --- Operators ---
+    
+    def __add__(self, other):
+        other = ensure_var(other)
+        def _grad(g):
+            other.grad += g
+            self.grad += g
+        return Var(self.val + other.val, parents=[self, other], grad_fn=_grad)
+
+    def __radd__(self, other):
+        return self.__add__(other)
+
+    def __sub__(self, other):
+        other = ensure_var(other)
+        def _grad(g):
+             self.grad += g
+             other.grad -= g
+        return Var(self.val - other.val, parents=[self, other], grad_fn=_grad)
+
+    def __rsub__(self, other):
+        other = ensure_var(other)
+        def _grad(g):
+            other.grad += g
+            self.grad -= g
+        return Var(other.val - self.val, parents=[self, other], grad_fn=_grad)
+
+    def __mul__(self, other):
+        other = ensure_var(other)
+        def _grad(g):
+            self.grad += g * other.val
+            other.grad += g * self.val
+        return Var(self.val * other.val, parents=[self, other], grad_fn=_grad)
+
+    def __rmul__(self, other):
+        return self.__mul__(other)
+
+    def __truediv__(self, other):
+        other = ensure_var(other)
+        def _grad(g):
+            self.grad += g / other.val
+            other.grad += -g * self.val / (other.val ** 2)
+        return Var(self.val / other.val, parents=[self, other], grad_fn=_grad)
+
+    def __rtruediv__(self, other):
+        other = ensure_var(other)
+        def _grad(g):
+            other.grad += g / self.val
+            self.grad += -g * other.val / (self.val ** 2)
+        return Var(other.val / self.val, parents=[self, other], grad_fn=_grad)
+
+    def __neg__(self):
+        def _grad(g):
+            self.grad -= g
+        return Var(-self.val, parents=[self], grad_fn=_grad)
+
+    def __pow__(self, other):
+        if isinstance(other, Var):
+            # u^v
+            val = self.val ** other.val
+            def _grad(g):
+                if self.val > 0:
+                     self.grad += other.val * (self.val ** (other.val - 1)) * g
+                     other.grad += val * math.log(self.val) * g
+            return Var(val, parents=[self, other], grad_fn=_grad)
+        else:
+            # u^c
+            val = self.val ** other
+            def _grad(g):
+                self.grad += other * (self.val ** (other - 1)) * g
+            return Var(val, parents=[self], grad_fn=_grad)
+
+    # Comparisons (return bool, no grad)
+    def __lt__(self, other): return self.val < (other.val if isinstance(other, Var) else other)
+    def __gt__(self, other): return self.val > (other.val if isinstance(other, Var) else other)
+    def __le__(self, other): return self.val <= (other.val if isinstance(other, Var) else other)
+    def __ge__(self, other): return self.val >= (other.val if isinstance(other, Var) else other)
+
+
+def ensure_var(x):
+    if isinstance(x, Var):
+        return x
+    return Var(x)
+
+# --- Math Functions ---
+
+def sqrt(x):
+    x = ensure_var(x)
+    val = math.sqrt(x.val)
+    def _grad(g):
+        x.grad += g / (2 * val)
+    return Var(val, parents=[x], grad_fn=_grad)
+
+def exp(x):
+    x = ensure_var(x)
+    val = math.exp(x.val)
+    def _grad(g):
+        x.grad += g * val
+    return Var(val, parents=[x], grad_fn=_grad)
+
+def log(x):
+    x = ensure_var(x)
+    val = math.log(x.val)
+    def _grad(g):
+        x.grad += g / x.val
+    return Var(val, parents=[x], grad_fn=_grad)
+
+
+
+==========================================
+FILE: dsl.py
+==========================================
+import re
+from ast_ir import Expr, Literal, Var, BinOp, UnaryOp, Call
+from gen_ir import LatentStmt, LetStmt, ObserveStmt, ModelIR, GuideIR, ProgramIR
+
+# Tokenizer for expressions (simple regex based)
+TOKEN_REGEX = re.compile(r'\s*(?:(\d+(?:\.\d*)?)|([a-zA-Z_]\w*)|([\+\-\*/\(\),]))\s*')
+
+def tokenize(text):
+    tokens = []
+    pos = 0
+    while pos < len(text):
+        match = TOKEN_REGEX.match(text, pos)
+        if not match:
+            raise ValueError(f"Invalid syntax at: {text[pos:]}")
+        if match.group(1):
+            tokens.append(('NUMBER', float(match.group(1))))
+        elif match.group(2):
+            tokens.append(('ID', match.group(2)))
+        elif match.group(3):
+            tokens.append(('OP', match.group(3)))
+        pos = match.end()
+    return tokens
+
+class ExprParser:
+    def __init__(self, tokens):
+        self.tokens = tokens
+        self.pos = 0
+
+    def cur(self):
+        if self.pos < len(self.tokens):
+            return self.tokens[self.pos]
+        return None
+
+    def consume(self, expected_type=None, expected_val=None):
+        token = self.cur()
+        if not token:
+            raise ValueError("Unexpected end of input")
+        if expected_type and token[0] != expected_type:
+            raise ValueError(f"Expected {expected_type}, got {token[0]}")
+        if expected_val and token[1] != expected_val:
+            raise ValueError(f"Expected {expected_val}, got {token[1]}")
+        self.pos += 1
+        return token
+
+    def parse(self):
+        return self.parse_expr()
+
+    def parse_expr(self):
+        return self.parse_term()
+
+    def parse_term(self):
+        left = self.parse_factor()
+        while True:
+            t = self.cur()
+            if t and t[0] == 'OP' and t[1] in ('+', '-'):
+                self.consume()
+                right = self.parse_factor()
+                left = BinOp(t[1], left, right)
+            else:
+                break
+        return left
+
+    def parse_factor(self):
+        left = self.parse_atom()
+        while True:
+            t = self.cur()
+            if t and t[0] == 'OP' and t[1] in ('*', '/'):
+                self.consume()
+                right = self.parse_atom()
+                left = BinOp(t[1], left, right)
+            else:
+                break
+        return left
+    
+    def parse_atom(self):
+        t = self.cur()
+        if not t:
+             raise ValueError("Unexpected end of expression")
+        
+        if t[0] == 'NUMBER':
+            self.consume()
+            return Literal(t[1])
+        elif t[0] == 'ID':
+            name = t[1]
+            self.consume()
+            # Check for function call
+            if self.cur() and self.cur()[1] == '(':
+                self.consume(expected_val='(')
+                args = []
+                if self.cur() and self.cur()[1] != ')':
+                    args.append(self.parse_expr())
+                    while self.cur() and self.cur()[1] == ',':
+                        self.consume()
+                        args.append(self.parse_expr())
+                self.consume(expected_val=')')
+                return Call(name, args)
+            return Var(name)
+        elif t[1] == '(':
+            self.consume()
+            e = self.parse_expr()
+            self.consume(expected_val=')')
+            return e
+        elif t[1] == '-':
+             self.consume()
+             e = self.parse_atom() # -x is UnaryOp
+             return UnaryOp('-', e)
+        else:
+            raise ValueError(f"Unexpected token: {t}")
+
+def parse_expression_string(s):
+    tokens = tokenize(s)
+    parser = ExprParser(tokens)
+    return parser.parse()
+
+def parse_program(source: str) -> ProgramIR:
+    lines = source.splitlines()
+    model_stmts = []
+    guide_stmts = []
+    
+    mode = None # 'model' or 'guide'
+    
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+            
+        if line == 'model:':
+            mode = 'model'
+            continue
+        elif line == 'guide:':
+            mode = 'guide'
+            continue
+            
+        parts = line.split()
+        keyword = parts[0]
+        
+        if keyword == 'latent':
+            # Format: latent <name> ~ <Dist>(<args>)
+            m = re.match(r'latent\s+(\w+)\s*~\s*(\w+)\((.*)\)', line)
+            if not m:
+                raise ValueError(f"Invalid latent stmt: {line}")
+            name = m.group(1)
+            dist_type = m.group(2)
+            args_str = m.group(3)
+            
+            args_tokens = tokenize(args_str)
+            p = ExprParser(args_tokens)
+            args = []
+            if args_str.strip():
+                args.append(p.parse_expr())
+                while p.cur() and p.cur()[1] == ',':
+                    p.consume()
+                    args.append(p.parse_expr())
+            
+            stmt = LatentStmt(name, dist_type, args)
+            if mode == 'model':
+                model_stmts.append(stmt)
+            else:
+                guide_stmts.append(stmt)
+                
+        elif keyword == 'let':
+            # Format: let x = <expr>
+            m = re.match(r'let\s+(\w+)\s*=\s*(.*)', line)
+            if not m:
+                raise ValueError(f"Invalid let stmt: {line}")
+            name = m.group(1)
+            expr_str = m.group(2)
+            expr = parse_expression_string(expr_str)
+            if mode == 'model':
+                model_stmts.append(LetStmt(name, expr))
+            else:
+                # Guides shouldn't implicitly have lets according to spec? 
+                # Prompt says: "Section guide: followed by latent lines."
+                # But let's allow it if user wants, or just ignore/error? 
+                # Prompt: "GuideIR (list of LatentStmts)". So probably no LetStmts in guide.
+                raise ValueError("Let statements not allowed in guide")
+
+        elif keyword == 'observe':
+            # Format: observe <name> ~ <Dist>(<args>) = <val>
+            m = re.match(r'observe\s+(\w+)\s*~\s*(\w+)\((.*)\)\s*=\s*(.*)', line)
+            if not m:  
+                 raise ValueError(f"Invalid observe stmt: {line}")
+            name = m.group(1)
+            dist_type = m.group(2)
+            dist_args_str = m.group(3)
+            val_str = m.group(4)
+            
+            # Parse dist args
+            args_tokens = tokenize(dist_args_str)
+            p = ExprParser(args_tokens)
+            args = []
+            if dist_args_str.strip():
+                args.append(p.parse_expr())
+                while p.cur() and p.cur()[1] == ',':
+                    p.consume()
+                    args.append(p.parse_expr())
+                 
+            observed_val = float(val_str)
+            
+            if mode == 'model':
+                model_stmts.append(ObserveStmt(name, dist_type, args, observed_val))
+            else:
+                raise ValueError("Observe statements not allowed in guide")
+                
+    return ProgramIR(ModelIR(model_stmts), GuideIR(guide_stmts))
+
+
+
+==========================================
+FILE: gen_ir.py
+==========================================
+from dataclasses import dataclass
+from typing import List, Optional
+from ast_ir import Expr
+
+@dataclass
+class LatentStmt:
+    name: str
+    dist_type: str
+    args: List[Expr]
+
+@dataclass
+class LetStmt:
+    name: str
+    expr: Expr
+
+@dataclass
+class ObserveStmt:
+    name: str
+    dist_type: str
+    args: List[Expr]
+    observed_val: float
+
+@dataclass
+class ModelIR:
+    stmts: List[Union[LatentStmt, LetStmt, ObserveStmt]]
+
+@dataclass
+class GuideIR:
+    stmts: List[LatentStmt]
+
+@dataclass
+class ProgramIR:
+    model: ModelIR
+    guide: GuideIR
+
+
+
+==========================================
+FILE: interpreter.py
+==========================================
+from typing import Dict, Any, List, Tuple
+from adev_ir import *
+from ast_ir import eval_expr, Var, Literal
+import autodiff
+import math
+import random
+
+# Reuse logic from sim_density but adapted for the interpreter
+def gaussian_log_pdf(x, mu, sigma):
+    # Same polymorphic logic
+    if isinstance(sigma, autodiff.Var) or isinstance(x, autodiff.Var) or isinstance(mu, autodiff.Var):
+        x = autodiff.ensure_var(x)
+        mu = autodiff.ensure_var(mu)
+        sigma = autodiff.ensure_var(sigma)
+        return -0.5 * math.log(2 * math.pi) - autodiff.log(sigma) - 0.5 * ((x - mu) / sigma) ** 2
+    else:
+        return -0.5 * math.log(2 * math.pi) - math.log(sigma) - 0.5 * ((x - mu) / sigma) ** 2
+
+def bernoulli_log_pmf(k, p):
+    if isinstance(p, autodiff.Var) or isinstance(k, autodiff.Var):
+        p = autodiff.ensure_var(p)
+        k = autodiff.ensure_var(k)
+        return k * autodiff.log(p) + (1 - k) * autodiff.log(1 - p)
+    else:
+         return k * math.log(p) + (1 - k) * math.log(1 - p)
+
+class Context:
+    def __init__(self):
+        self.log_p_accum = 0.0
+        self.log_q_accum = 0.0 # Track log_q for score terms if needed
+        self.score_terms = [] # List of (log_q_term) for reinforce
+        
+def eval_term(term: Term, env: Dict[str, Any], ctx: Context) -> Any:
+    if isinstance(term, Ret):
+        return eval_expr(term.expr, env)
+        
+    elif isinstance(term, Bind):
+        # x <- op
+        val = eval_term(term.op, env, ctx)
+        # bind x
+        new_env = env.copy()
+        new_env[term.name] = val
+        return eval_term(term.body, new_env, ctx)
+        
+    elif isinstance(term, Let):
+        val = eval_expr(term.expr, env)
+        new_env = env.copy()
+        new_env[term.name] = val
+        return eval_term(term.body, new_env, ctx)
+        
+    elif isinstance(term, Sample):
+        # Standard Sampling (Forward Pass / Sim Mode)
+        args_val = [eval_expr(arg, env) for arg in term.args]
+        if term.dist_type == 'Normal':
+            mu, sigma = args_val
+            return random.gauss(mu, sigma)
+        elif term.dist_type == 'Bernoulli':
+            p = args_val[0]
+            return 1.0 if random.random() < p else 0.0
+        else:
+             raise ValueError(f"Unknown dist: {term.dist_type}")
+             
+    elif isinstance(term, Expectation):
+        # Interpret Expectation as a single sample for MC estimation
+        # (Since main.py handles the K loop)
+        return eval_term(term.body, env, ctx)
+
+    elif isinstance(term, AdevReparam):
+        # ADEV Gradient Execution for Reparam
+        # x = mu + sigma * eps
+        args_val = [eval_expr(arg, env) for arg in term.args]
+        mu, sigma = args_val
+        epsilon = random.gauss(0, 1)
+        x_ad = mu + sigma * epsilon
+        
+        # We also compute and track log_q for ELBO metric and Score terms implicitly
+        # (Though Reparam doesn't need Score term, we need log_q for ELBO value)
+        log_q = gaussian_log_pdf(x_ad, mu, sigma)
+        
+        # In make_elbo_term, we emitted Score(-log_q).
+        # We need to make sure that Variable matches this.
+        # But we haven't bound it to a name accessible by the explicit Score(-logq) term?
+        # make_elbo_term uses "log_q_" + name. 
+        # So we should bind it in the env!
+        env["log_q_" + term.site_name] = log_q
+        
+        return x_ad
+        
+    elif isinstance(term, AdevScore):
+        args_val = [eval_expr(arg, env) for arg in term.args]
+        p = args_val[0]
+        x_val = 1.0 if random.random() < (p.val if isinstance(p, autodiff.Var) else p) else 0.0
+        x_ad = autodiff.Var(x_val) 
+        
+        log_q = bernoulli_log_pmf(x_ad, p)
+        
+        # Bind for ELBO Score(-logq)
+        env["log_q_" + term.site_name] = log_q
+        
+        # Add to score terms accumulator (for Reinforce)
+        # Note: AdevScore implies we need Reinforce term.
+        ctx.score_terms.append(log_q)
+        
+        return x_ad
+        
+    elif isinstance(term, Sample):
+        # Standard Sample (for untransformed execution)
+        args_val = [eval_expr(arg, env) for arg in term.args]
+        if term.dist_type == 'Normal':
+            mu, sigma = args_val
+            val = random.gauss(mu, sigma)
+            log_q = gaussian_log_pdf(val, mu, sigma)
+        elif term.dist_type == 'Bernoulli':
+            p = args_val[0]
+            val = 1.0 if random.random() < p else 0.0
+            log_q = bernoulli_log_pmf(val, p)
+        else:
+             raise ValueError(f"Unknown dist: {term.dist_type}")
+             
+        # Bind log_q for manual scoring matching
+        env["log_q_" + term.site_name] = log_q
+        return val
+        
+    elif isinstance(term, Prim):
+        if term.op == 'log_pdf':
+             # Args: [dist_type, val, ...dist_args]
+             args_val = [eval_expr(arg, env) for arg in term.args]
+             dist_type = args_val[0] # Literal
+             val = args_val[1]
+             dist_args = args_val[2:]
+             
+             if dist_type == 'Normal':
+                 return gaussian_log_pdf(val, dist_args[0], dist_args[1])
+             elif dist_type == 'Bernoulli':
+                 return bernoulli_log_pmf(val, dist_args[0])
+        else:
+             raise ValueError(f"Unknown Prim: {term.op}")
+             
+    elif isinstance(term, Score):
+        val = eval_expr(term.expr, env)
+        ctx.log_p_accum += val # We assume Score is used for log_p accumulation in this ELBO construction
+        return 0.0
+        
+    return 0.0
+
+def run_adev_program(term: Term, guide_params: Dict[str, float]) -> Tuple[float, Dict[str, float]]:
+    # 1. Setup AD
+    autodiff.reset_tape()
+    ad_params = {k: autodiff.Var(v, name=k) for k, v in guide_params.items()}
+    
+    # 2. Run Interpreter
+    ctx = Context()
+    env = ad_params.copy() # Bind parameters
+    
+    # Result of ELBO term usually is 0, side effects are in ctx
+    eval_term(term, env, ctx)
+    
+    # 3. Construct Surrogate Objective
+    # ELBO = log P - log Q
+    elbo = ctx.log_p_accum - ctx.log_q_accum
+    
+    surrogate = elbo
+    
+    # Score Function Terms: (ELBO_detached) * sum(log_q_i)
+    if ctx.score_terms:
+        elbo_val = elbo.val if isinstance(elbo, autodiff.Var) else elbo
+        for term in ctx.score_terms:
+            surrogate += elbo_val * term
+            
+    # 4. Backward
+    if isinstance(surrogate, autodiff.Var):
+        surrogate.backward()
+        
+    grads = {k: v.grad for k, v in ad_params.items()}
+    elbo_float = elbo.val if isinstance(elbo, autodiff.Var) else elbo
+    
+    return elbo_float, grads
+
+
+
+==========================================
+FILE: main.py
+==========================================
+import argparse
+import sys
+import random
+from ast_ir import Var, BinOp, UnaryOp, Call, Literal
+from dsl import parse_program
+from optimize import optimize_program
+from transforms import make_elbo_term, adev_transform
+from interpreter import run_adev_program
+
+def get_params_from_ast(expr):
+    params = set()
+    if isinstance(expr, Var):
+        params.add(expr.name)
+    elif isinstance(expr, BinOp):
+        params.update(get_params_from_ast(expr.left))
+        params.update(get_params_from_ast(expr.right))
+    elif isinstance(expr, UnaryOp):
+        params.update(get_params_from_ast(expr.expr))
+    elif isinstance(expr, Call):
+        for arg in expr.args:
+            params.update(get_params_from_ast(arg))
+    return params
+
+def extract_guide_params(ir):
+    params = set()
+    for stmt in ir.guide.stmts:
+        for arg in stmt.args:
+            params.update(get_params_from_ast(arg))
+    return params
+
+def main():
+    parser = argparse.ArgumentParser(description='Probabilistic Programming with structural ADEV (PLDI 2024)')
+    parser.add_argument('file', help='The .prob file to run')
+    parser.add_argument('--samples', type=int, default=100, help='Samples per step')
+    parser.add_argument('--steps', type=int, default=500, help='Optimization steps')
+    parser.add_argument('--lr', type=float, default=0.05, help='Learning rate')
+    
+    args, unknown = parser.parse_known_args()
+
+    # Parse initial params overrides
+    cli_params = {}
+    i = 0
+    while i < len(unknown):
+        arg = unknown[i]
+        if arg.startswith('--'):
+            key = arg[2:]
+            if i + 1 < len(unknown):
+                try:
+                    val = float(unknown[i+1])
+                    cli_params[key] = val
+                    i += 2
+                    continue
+                except ValueError:
+                    pass
+        i += 1
+
+    with open(args.file, 'r') as f:
+        source = f.read()
+
+    # 1. Parse & Optimize
+    ir = parse_program(source)
+    ir = optimize_program(ir)
+
+    print("=== Program Compile ===")
+    print("Generating ELBO Objective Term...")
+    elbo_term = make_elbo_term(ir)
+    print("Applying ADEV Transformation (Auto-Deriving Gradient Estimator)...")
+    adev_term = adev_transform(elbo_term)
+
+    # 2. Init Params
+    discovered_params = extract_guide_params(ir)
+    guide_params = {}
+    for p in discovered_params:
+        if p in cli_params:
+            guide_params[p] = cli_params[p]
+        else:
+            if p.startswith('s'):
+                guide_params[p] = 1.0
+            elif p.startswith('p'):
+                guide_params[p] = 0.5
+            else:
+                guide_params[p] = 0.0
+
+    print(f"\nInitial Params: {guide_params}")
+
+    # 3. Training Loop
+    print(f"\n=== ADEV Optimization (Steps={args.steps}, LR={args.lr}) ===")
+    print(f"{'Step':<10} {'ELBO':<15} {'ADEV Grad Norm':<15}")
+    
+    for step in range(args.steps):
+        
+        # Monte Carlo Estimation
+        total_elbo = 0.0
+        total_grads = {k: 0.0 for k in guide_params}
+        
+        for _ in range(args.samples):
+            elbo_sample, grads_sample = run_adev_program(adev_term, guide_params)
+            total_elbo += elbo_sample
+            for k, g in grads_sample.items():
+                total_grads[k] += g
+                
+        # Average
+        elbo = total_elbo / args.samples
+        avg_grads = {k: v / args.samples for k, v in total_grads.items()}
+        
+        # Update Params (SGD)
+        grad_norm = 0.0
+        for k, g in avg_grads.items():
+            guide_params[k] += args.lr * g
+            grad_norm += g**2
+            
+            # Simple Constraint (Sigma > 0)
+            if k.startswith('s') and guide_params[k] <= 0:
+                 guide_params[k] = 0.01
+            
+            # Probability Constraint (0 < p < 1)
+            if k.startswith('p'):
+                if guide_params[k] <= 0: guide_params[k] = 0.01
+                if guide_params[k] >= 1: guide_params[k] = 0.99
+                 
+        grad_norm = grad_norm ** 0.5
+
+        if step % 50 == 0 or step == args.steps - 1:
+            print(f"{step:<10} {elbo:<15.4f} {grad_norm:<15.4f}")
+
+    print("\n=== Final Results ===")
+    print(f"Final ELBO: {elbo:.4f}")
+    print("Final Params:")
+    for k, v in guide_params.items():
+        print(f"  {k} = {v:.4f}")
+    print("\nNOTE: Gradients were computed using the structural ADEV compiler pipeline.")
+
+if __name__ == '__main__':
+    main()
+
+
+
+==========================================
+FILE: optimize.py
+==========================================
+from ast_ir import Expr, Literal, BinOp, UnaryOp, Call, eval_expr
+from gen_ir import ProgramIR, ModelIR, GuideIR, LatentStmt, LetStmt, ObserveStmt
+
+def optimize_expr(expr: Expr) -> Expr:
+    if isinstance(expr, Literal):
+        return expr
+    elif isinstance(expr, BinOp):
+        left = optimize_expr(expr.left)
+        right = optimize_expr(expr.right)
+        if isinstance(left, Literal) and isinstance(right, Literal):
+            # Constant fold
+            val = eval_expr(BinOp(expr.op, left, right), {})
+            return Literal(val)
+        return BinOp(expr.op, left, right)
+    elif isinstance(expr, UnaryOp):
+        inner = optimize_expr(expr.expr)
+        if isinstance(inner, Literal):
+            val = eval_expr(UnaryOp(expr.op, inner), {})
+            return Literal(val)
+        return UnaryOp(expr.op, inner)
+    elif isinstance(expr, Call):
+        args = [optimize_expr(arg) for arg in expr.args]
+        if all(isinstance(a, Literal) for a in args):
+            val = eval_expr(Call(expr.func, args), {})
+            return Literal(val)
+        return Call(expr.func, args)
+    else:
+        # Var and others
+        return expr
+
+def optimize_program(ir: ProgramIR) -> ProgramIR:
+    new_model_stmts = []
+    for stmt in ir.model.stmts:
+        if isinstance(stmt, LatentStmt):
+            new_model_stmts.append(LatentStmt(
+                stmt.name,
+                stmt.dist_type,
+                [optimize_expr(arg) for arg in stmt.args]
+            ))
+        elif isinstance(stmt, LetStmt):
+            new_model_stmts.append(LetStmt(
+                stmt.name, 
+                optimize_expr(stmt.expr)
+            ))
+        elif isinstance(stmt, ObserveStmt):
+            new_model_stmts.append(ObserveStmt(
+                stmt.name, 
+                stmt.dist_type,
+                [optimize_expr(arg) for arg in stmt.args],
+                stmt.observed_val
+            ))
+            
+    new_guide_stmts = []
+    for stmt in ir.guide.stmts:
+        # Guide only contains LatentStmt usually
+        if isinstance(stmt, LatentStmt):
+            new_guide_stmts.append(LatentStmt(
+                stmt.name, 
+                stmt.dist_type,
+                [optimize_expr(arg) for arg in stmt.args]
+            ))
+        
+    return ProgramIR(ModelIR(new_model_stmts), GuideIR(new_guide_stmts))
+
+
+
+==========================================
+FILE: params.py
+==========================================
+import math
+import autodiff
+
+class ParamStore:
+    _params = {} # name -> {'val': float, 'constraint': str}
+    
+    @classmethod
+    def clear(cls):
+        cls._params = {}
+        
+    @classmethod
+    def register(cls, name, init_val, constraint='real'):
+        if name not in cls._params:
+            cls._params[name] = {'val': init_val, 'constraint': constraint}
+            
+    @classmethod
+    def get_var(cls, name):
+        """Returns the parameter as a Var, transforming if necessary."""
+        if name not in cls._params:
+            raise ValueError(f"Param {name} not registered")
+        
+        p = cls._params[name]
+        raw_val = p['val']
+        constraint = p['constraint']
+        
+        # Create a leaf node (no parents) for the raw parameter
+        # We name it so we can find it later if needed, but mainly we just hold the object
+        raw_var = autodiff.Var(raw_val, name=name)
+        
+        if constraint == 'positive':
+            # Bijector: softplus
+            # val = log(1 + exp(raw))
+            # We assume the raw value is in real space
+            return autodiff.softplus(raw_var)
+        else:
+            return raw_var
+
+    @classmethod
+    def update_params(cls, lr):
+        """Standard SGD update on raw parameters using accumulated gradients in TAPE/Leafs."""
+        # This is tricky because Var objects are recreated every forward pass.
+        # We need to capture the gradients from the specific Var instances used in the LAST forward pass.
+        # Wait, the Var instances in TAPE are new every time.
+        # But 'raw_var' created in get_var is the leaf.
+        # We need to find those leaves.
+        # 
+        # Strategy: 
+        # 1. We keep track of the 'active' leaf Vars created during get_var in the current pass?
+        # 2. Or we iterate the global TAPE? No, leaves (no parents) aren't in TAPE usually.
+        # 
+        # FIX: Let's register leaves in a `active_params` list during usage?
+        pass
+
+# We need a way to link the transient Var objects of the computation graph back to the persistent store.
+# Revised ParamStore:
+
+class Parameter:
+    def __init__(self, value, name, constraint='real'):
+        self.value = value
+        self.name = name
+        self.constraint = constraint
+        self.grad_acc = 0.0 # Accumulate grad here across batches/steps if needed
+        
+    def get_differentiable(self):
+        """Creates a Var that links back to this Parameter."""
+        v = autodiff.Var(self.value, name=self.name)
+        # We attach a hook or simply manually copy grad back?
+        # The simplest way: The Var v will receive .grad during backward().
+        # We need to extract it. 
+        # Let's attach the Parameter object to the Var so we can find it.
+        v.param_ref = self 
+        
+        if self.constraint == 'positive':
+            return autodiff.softplus(v)
+        return v
+
+class GlobalStore:
+    params = {}
+    
+    @classmethod
+    def clear(cls):
+        cls.params = {}
+    
+    @classmethod
+    def get_param(cls, name, init_val=0.0, constraint='real'):
+        if name not in cls.params:
+            cls.params[name] = Parameter(init_val, name, constraint)
+        return cls.params[name]
+    
+    @classmethod
+    def active_vars(cls):
+        """Return list of Vars corresponding to parameters for the current graph."""
+        # Actually, the user calls get_param().get_differentiable()
+        # We should probably return the list of Parameter objects 
+        # but we need the specific Var instances that have the grads!
+        return [] 
+
+# Let's simplify:
+# get_param returns a Var. We add that Var to a list 'active_leaves'.
+# When updating, we iterate 'active_leaves', read .grad, apply to GlobalStore.
+
+class ActiveSession:
+    leaves = []
+    
+    @classmethod
+    def reset(cls):
+        cls.leaves = []
+        
+    @classmethod
+    def track(cls, var):
+        cls.leaves.append(var)
+
+def get_param_var(name, init_val=0.0, constraint='real'):
+    p = GlobalStore.get_param(name, init_val, constraint)
+    v = p.get_differentiable()
+    
+    # If constraint applied, v is the result of softplus (parent is raw).
+    # We need the RAW variable (the leaf) to update.
+    # softplus(v) -> parent is v.
+    
+    leaf = v
+    if constraint == 'positive':
+        # v is softplus node. v.parents[0] is the raw var.
+        leaf = v.parents[0]
+        
+    ActiveSession.track(leaf)
+    return v
+
+def optimizer_step(lr):
+    for leaf in ActiveSession.leaves:
+        if hasattr(leaf, 'param_ref'):
+            # GD update
+            # Gradient Ascent on ELBO -> w = w + lr * grad
+             leaf.param_ref.value += lr * leaf.grad
+             
+             # Reset grad for next pass
+             leaf.grad = 0.0
+
+
+
+==========================================
+FILE: sim_density.py
+==========================================
+import math
+import random
+from typing import List, Dict, Callable, Tuple
+from ast_ir import eval_expr
+from gen_ir import ProgramIR, LatentStmt, LetStmt, ObserveStmt
+import autodiff
+
+Trace = Dict[str, float]
+
+def gaussian_log_pdf(x, mu, sigma):
+    # Polymorphic log pdf
+    if isinstance(sigma, autodiff.Var) or isinstance(x, autodiff.Var) or isinstance(mu, autodiff.Var):
+        x = autodiff.ensure_var(x)
+        mu = autodiff.ensure_var(mu)
+        sigma = autodiff.ensure_var(sigma)
+        return -0.5 * math.log(2 * math.pi) - autodiff.log(sigma) - 0.5 * ((x - mu) / sigma) ** 2
+    else:
+        return -0.5 * math.log(2 * math.pi) - math.log(sigma) - 0.5 * ((x - mu) / sigma) ** 2
+
+def bernoulli_log_pmf(k, p):
+    # Polymorphic log pmf
+    # k is 0 or 1
+    if isinstance(p, autodiff.Var) or isinstance(k, autodiff.Var):
+        p = autodiff.ensure_var(p)
+        k = autodiff.ensure_var(k) # Though k is usually observed/sampled discrete
+        # log(p^k * (1-p)^(1-k)) = k*log(p) + (1-k)*log(1-p)
+        # Avoid log(0) with clamping or assume p in (0,1)
+        return k * autodiff.log(p) + (1 - k) * autodiff.log(1 - p)
+    else:
+        return k * math.log(p) + (1 - k) * math.log(1 - p)
+
+def compile_sim(ir: ProgramIR) -> Callable[[Dict[str, float], int], List[Tuple[Trace, float, float]]]:
+    def simulate(guide_params: Dict[str, float], K: int) -> List[Tuple[Trace, float, float]]:
+        results = []
+        for _ in range(K):
+            trace = {}
+            log_q = 0.0
+            
+            # Guide
+            env = guide_params.copy()
+            for stmt in ir.guide.stmts:
+                # stmt.args is list of Expr
+                args_vals = [eval_expr(arg, env) for arg in stmt.args]
+                
+                if stmt.dist_type == 'Normal':
+                    mu, sigma = args_vals
+                    val = random.gauss(mu, sigma)
+                    log_q += gaussian_log_pdf(val, mu, sigma)
+                elif stmt.dist_type == 'Bernoulli':
+                    p = args_vals[0]
+                    val = 1.0 if random.random() < p else 0.0
+                    log_q += bernoulli_log_pmf(val, p)
+                else:
+                    raise ValueError(f"Unknown dist: {stmt.dist_type}")
+
+                trace[stmt.name] = val
+                env[stmt.name] = val
+                
+            # Model
+            log_p = 0.0
+            model_env = trace.copy()
+            for stmt in ir.model.stmts:
+                if isinstance(stmt, LatentStmt):
+                    if stmt.name in trace:
+                        val = trace[stmt.name]
+                        args_vals = [eval_expr(arg, model_env) for arg in stmt.args]
+                        if stmt.dist_type == 'Normal':
+                            mu, sigma = args_vals
+                            log_p += gaussian_log_pdf(val, mu, sigma)
+                        elif stmt.dist_type == 'Bernoulli':
+                            p = args_vals[0]
+                            log_p += bernoulli_log_pmf(val, p)
+                        else:
+                             raise ValueError(f"Unknown dist: {stmt.dist_type}")
+                elif isinstance(stmt, LetStmt):
+                    val = eval_expr(stmt.expr, model_env)
+                    model_env[stmt.name] = val
+                elif isinstance(stmt, ObserveStmt):
+                    args_vals = [eval_expr(arg, model_env) for arg in stmt.args]
+                    val = stmt.observed_val
+                    if stmt.dist_type == 'Normal':
+                         mu, sigma = args_vals
+                         log_p += gaussian_log_pdf(val, mu, sigma)
+                    elif stmt.dist_type == 'Bernoulli':
+                         p = args_vals[0]
+                         log_p += bernoulli_log_pmf(val, p)
+                    else:
+                        raise ValueError(f"Unknown dist: {stmt.dist_type}")
+            
+            results.append((trace, log_p, log_q))
+        return results
+    return simulate
+
+def compile_log_density(ir: ProgramIR) -> Callable[[Dict[str, float], Dict[str, float]], Tuple[float, float]]:
+    # This function is used to check density of a trace, less critical for ADEV gradient generation 
+    # but essential for checking correctness. Updating to match new IR.
+    def density(guide_params: Dict[str, float], trace: Dict[str, float]) -> Tuple[float, float]:
+        log_q = 0.0
+        log_p = 0.0
+        
+        # Guide
+        env = guide_params.copy()
+        env.update(trace) 
+        for stmt in ir.guide.stmts:
+            if stmt.name in trace:
+                val = trace[stmt.name]
+                args_vals = [eval_expr(arg, env) for arg in stmt.args]
+                if stmt.dist_type == 'Normal':
+                    mu, sigma = args_vals
+                    log_q += gaussian_log_pdf(val, mu, sigma)
+                elif stmt.dist_type == 'Bernoulli':
+                    p = args_vals[0]
+                    log_q += bernoulli_log_pmf(val, p)
+                
+        # Model
+        model_env = trace.copy()
+        for stmt in ir.model.stmts:
+            if isinstance(stmt, LatentStmt):
+                if stmt.name in trace:
+                    val = trace[stmt.name]
+                    args_vals = [eval_expr(arg, model_env) for arg in stmt.args]
+                    if stmt.dist_type == 'Normal':
+                        mu, sigma = args_vals
+                        log_p += gaussian_log_pdf(val, mu, sigma)
+                    elif stmt.dist_type == 'Bernoulli':
+                        p = args_vals[0]
+                        log_p += bernoulli_log_pmf(val, p)
+
+            elif isinstance(stmt, LetStmt):
+                val = eval_expr(stmt.expr, model_env)
+                model_env[stmt.name] = val
+            elif isinstance(stmt, ObserveStmt):
+                args_vals = [eval_expr(arg, model_env) for arg in stmt.args]
+                val = stmt.observed_val
+                if stmt.dist_type == 'Normal':
+                    mu, sigma = args_vals
+                    log_p += gaussian_log_pdf(val, mu, sigma)
+                elif stmt.dist_type == 'Bernoulli':
+                    p = args_vals[0]
+                    log_p += bernoulli_log_pmf(val, p)
+                
+        return log_p, log_q
+    return density
+
+def compile_adev_gradient(ir: ProgramIR) -> Callable[[Dict[str, float], int], Dict[str, float]]:
+    """
+    Compiler Pass: ADEV Transformation Gradient Estimator.
+    
+    This function acts as the compiled artifact of the `adev` transformation applied to the ELBO objective:
+    grad_phi(ELBO) = E[ adev{sim_q}(trace) ]
+    
+    Correspondence to PLDI 2024 "Probabilistic Programming with Programmable Variational Inference":
+    1. **sim{.} (Section 4)**: 
+       Implemented by `compile_sim`, which generates execution traces (Effectively `sim{model}`).
+    
+    2. **density{.} (Section 4)**:
+       Implemented by the `gaussian_log_pdf` and `bernoulli_log_pmf` calls within the estimator, 
+       representing the evaluation of `log density{model}(trace)`.
+       
+    3. **adev{.} (Section 5, Fig 6)**:
+       This compiler pass implements the `adev` transformation rules for a subset of Gen:
+       - **Reparameterization Rule**: For Normal distributions, we transform sample sites 
+         using the reparameterization trick (z = mu + sigma*eps), flowing gradients pathwise.
+       - **Score Function Rule**: For Discrete (Bernoulli) distributions, we apply the 
+         score function estimator logic (adding `log_q * signal` terms).
+       - **Objective**: The objective constructed `elbo_ad` acts as the `Let` binding in ADEV 
+         where gradients from both strategies are combined.
+         
+    Limitation:
+    This is a specialized implementation for an ELBO-only subset of the full ADEV calculus. 
+    It does not support arbitrary ADEV terms or the `dom{}` domination checking transformation.
+    """
+    simulate = compile_sim(ir) 
+    
+    def adev_estimator(guide_params: Dict[str, float], K: int) -> Dict[str, float]:
+        # 1. Simulate Traces 
+        traces = simulate(guide_params, K)
+        
+        # 2. Compute Gradients per Sample
+        total_grads = {k: 0.0 for k in guide_params}
+        
+        for trace, _, _ in traces:
+            autodiff.reset_tape()
+            
+            ad_params = {k: autodiff.Var(v, name=k) for k, v in guide_params.items()}
+            guide_env_ad = ad_params.copy()
+            model_env_ad = {} 
+            
+            log_q_ad = 0.0
+            score_function_terms = [] # List of (log_q_term) for non-reparam sites
+            
+            guide_env_float = guide_params.copy()
+            
+            # --- GUIDE PASS ---
+            for stmt in ir.guide.stmts:
+                # Evaluate AD params
+                args_ad = [eval_expr(arg, guide_env_ad) for arg in stmt.args]
+                args_float = [eval_expr(arg, guide_env_float) for arg in stmt.args]
+                
+                z_val = trace[stmt.name]
+                
+                if stmt.dist_type == 'Normal':
+                    # Reparameterization Rule
+                    mu_float, sigma_float = args_float
+                    epsilon = (z_val - mu_float) / sigma_float
+                    
+                    mu_ad, sigma_ad = args_ad
+                    z_ad = mu_ad + sigma_ad * epsilon # Pathwise flow
+                    
+                    guide_env_ad[stmt.name] = z_ad
+                    model_env_ad[stmt.name] = z_ad
+                    
+                    log_q_ad += gaussian_log_pdf(z_ad, mu_ad, sigma_ad)
+                    
+                elif stmt.dist_type == 'Bernoulli':
+                    # Score Function Rule
+                    # z is not reparameterizable, so z_ad is constant constant w.r.t phi in the flow
+                    # But we must track log_q(z|phi) for the score term
+                    p_ad = args_ad[0]
+                    
+                    # z_ad is just the value (stop gradient implicit as it's not from params)
+                    z_ad = autodiff.Var(z_val) 
+                    
+                    guide_env_ad[stmt.name] = z_ad
+                    model_env_ad[stmt.name] = z_ad
+                    
+                    term = bernoulli_log_pmf(z_ad, p_ad)
+                    log_q_ad += term
+                    score_function_terms.append(term)
+                    
+                else:
+                     raise ValueError(f"Unknown dist: {stmt.dist_type}")
+
+            # --- MODEL PASS ---
+            log_p_ad = 0.0
+            model_env_ad.update({k: v for k, v in trace.items() if k not in model_env_ad})
+            
+            for stmt in ir.model.stmts:
+                if isinstance(stmt, LatentStmt):
+                    if stmt.name in trace:
+                         z_ad = model_env_ad[stmt.name] 
+                         args_ad = [eval_expr(arg, model_env_ad) for arg in stmt.args]
+                         if stmt.dist_type == 'Normal':
+                             log_p_ad += gaussian_log_pdf(z_ad, *args_ad)
+                         elif stmt.dist_type == 'Bernoulli':
+                             log_p_ad += bernoulli_log_pmf(z_ad, *args_ad)
+
+                elif isinstance(stmt, LetStmt):
+                    val_ad = eval_expr(stmt.expr, model_env_ad)
+                    model_env_ad[stmt.name] = val_ad
+                elif isinstance(stmt, ObserveStmt):
+                    args_ad = [eval_expr(arg, model_env_ad) for arg in stmt.args]
+                    val = stmt.observed_val
+                    if stmt.dist_type == 'Normal':
+                         log_p_ad += gaussian_log_pdf(val, *args_ad)
+                    elif stmt.dist_type == 'Bernoulli':
+                         log_p_ad += bernoulli_log_pmf(val, *args_ad)
+            
+            # --- OBJECTIVE CONSTRUCTION ---
+            # ELBO = log P - log Q
+            elbo_ad = log_p_ad - log_q_ad
+            
+            # Reparam gradients flow naturally through elbo_ad.backward() because z_ad depends on phi
+            # Score Function gradients need explicit term: (log P - log Q) * grad(log Q)
+            # We add: (elbo_value) * log_q_score_term
+            
+            surrogate_objective = elbo_ad
+            
+            if score_function_terms:
+                elbo_val = elbo_ad.val # Detached value as signal
+                for term in score_function_terms:
+                    surrogate_objective += elbo_val * term
+            
+            surrogate_objective.backward()
+            
+            for k, var in ad_params.items():
+                total_grads[k] += var.grad
+                
+        avg_grads = {k: v / K for k, v in total_grads.items()}
+        return avg_grads
+        
+    return adev_estimator
+
+
+
+==========================================
+FILE: transforms.py
+==========================================
+from typing import List
+from adev_ir import *
+from gen_ir import ProgramIR, LatentStmt, LetStmt, ObserveStmt
+from ast_ir import Literal, Var
+
+def sim_transform(ir: ProgramIR) -> Term:
+    # Generates a term that returns a Trace (which we'll represent as a Dict in the interpreter)
+    # Trace construction logic is implicit in the Interpreter state for simplicity here,
+    # OR we make it explicit. Let's rely on the environment/interpreter to track the "active trace" being built.
+    
+    # Actually, simpler: Sim returns the trace object.
+    
+    def chain(stmts, idx):
+        if idx >= len(stmts):
+            return Ret(Literal(0)) # Return dummy, trace is side-effect or we return Env?
+        
+        stmt = stmts[idx]
+        if isinstance(stmt, LatentStmt):
+            # x <- Sample(...)
+            return Bind(
+                Sample(stmt.dist_type, stmt.args, stmt.name),
+                stmt.name,
+                chain(stmts, idx+1)
+            )
+        elif isinstance(stmt, LetStmt):
+            return Let(stmt.name, stmt.expr, chain(stmts, idx+1))
+        elif isinstance(stmt, ObserveStmt):
+            return chain(stmts, idx+1) # Ignore observe in Sim
+            
+    # We chain guide then model latents (sampling from prior if not in guide? No, Guide covers latents)
+    # Sim q: run guide.
+    return chain(ir.guide.stmts, 0)
+
+def density_transform(ir: ProgramIR) -> Term:
+    # Generates a term that computes log_p - log_q
+    # Assumes 'trace' is available or we replay values?
+    # Actually density takes a Trace. The interpreter needs to provide values from the trace for Sample sites.
+    
+    def chain(stmts, idx, mode='model'):
+        if idx >= len(stmts):
+            return Ret(Literal(0.0))
+        
+        stmt = stmts[idx]
+        if isinstance(stmt, LatentStmt):
+            # Score( logprob(x, dist) )
+            # In density mode, Sample terms become Score terms of their density
+            # We assume 'x' is bound in the environment (from trace)
+            
+            # The ADEV paper uses 'density' macro which splits the trace.
+            # Here we assume the interpreter handles "Sample" in density mode by looking up the value 
+            # and executing "Score".
+            
+            # Use specific Score term? 
+            # Let's keep it as Sample, but the Interpreter Mode determines behavior?
+            # No, transformation should be explicit.
+            
+            # We explicitly compute the logprob and Score it.
+            # But we need the value 'x'. 
+            # Let's assume the environment has 'x' loaded from trace before execution?
+            # Or we look it up.
+            
+            return Bind(
+                Score(Literal(0.0)), # Placeholder: Score(LogPdf(x, ...))
+                                     # Actual logic requires constructing the LogPdf expr
+                "_",
+                chain(stmts, idx+1, mode)
+            )
+            
+        elif isinstance(stmt, ObserveStmt):
+             # Score(LogPdf(val, ...))
+             return Bind(
+                 Score(Literal(0.0)),
+                 "_",
+                 chain(stmts, idx+1, mode)
+             )
+        else:
+             return chain(stmts, idx+1, mode)
+
+    # This is getting complicated to metaprogram correctly without a richer IR for Expr.
+    # To keep it effectively "Compiled", let's make the Interpreter smarter about the "Mode".
+    # So `sim` produces `Sample` terms. `density` produces `Score` terms?
+    
+    # Let's pivot: The ADEV transform operates on the Objective.
+    # The Objective is: `sim_q >>= (\trace. log_p(trace) - log_q(trace))`
+    
+    # We can represent `log_prob` computation as a Term.
+    pass 
+
+# Revised Strategy:
+# 1. compile_sim returns a Term that executes the Guide (Sampling). 
+#    It produces a Trace.
+# 2. compile_objective returns a Term that:
+#    a. Executes Sim (getting trace).
+#    b. Replays Guide on trace (computing log_q).
+#    c. Replays Model on trace (computing log_p).
+#    d. Returns (log_p - log_q).
+
+def adev_transform(term: Term) -> Term:
+    """
+    Transforms an ADEV Objective (Expectation) into a Gradient Estimator Term.
+    
+    Rule:
+    adev { E[m] } -> m' (where m' is the gradient estimator of m)
+    """
+    if isinstance(term, Expectation):
+        # The core rule: transform the body
+        return adev_transform_body(term.body)
+        
+    # If not an expectation, maybe it's already a term we want to differentiate directly?
+    # Paper implies adev acts on Expectation. 
+    return adev_transform_body(term)
+
+def adev_transform_body(term: Term) -> Term:
+    if isinstance(term, Ret):
+        return term
+        
+    if isinstance(term, Bind):
+        op = term.op
+        if isinstance(op, Sample):
+            if op.dist_type == 'Normal':
+                new_op = AdevReparam(op.dist_type, op.args, op.site_name)
+            elif op.dist_type == 'Bernoulli':
+                new_op = AdevScore(op.dist_type, op.args, op.site_name)
+            else:
+                new_op = op 
+        else:
+            new_op = op
+            
+        return Bind(new_op, term.name, adev_transform_body(term.body))
+        
+    if isinstance(term, Let):
+        return Let(term.name, term.expr, adev_transform_body(term.body))
+        
+    return term
+
+def make_elbo_term(ir: ProgramIR) -> Term:
+    # ELBO = E[ log P - log Q ]
+    # We construct the term M = (Run Guide; Score -logQ; Run Model; Score logP)
+    # Then we return Expectation(M)
+    
+    def chain_guide(idx):
+        if idx >= len(ir.guide.stmts):
+            return chain_model(0)
+        
+        stmt = ir.guide.stmts[idx]
+        return Bind(
+            Sample(stmt.dist_type, stmt.args, stmt.name),
+            stmt.name,
+            Bind(
+                Score(Var("log_q_" + stmt.name)), # Implicitly computed
+                "_",
+                chain_guide(idx+1)
+            )
+        )
+
+    def chain_model(idx):
+        if idx >= len(ir.model.stmts):
+            return Ret(Literal(0.0))
+            
+        stmt = ir.model.stmts[idx]
+        if isinstance(stmt, LatentStmt):
+            return Bind(
+                Prim("log_pdf", [Literal(stmt.dist_type), Var(stmt.name)] + stmt.args),
+                "lp_" + stmt.name,
+                Bind(
+                    Score(Var("lp_" + stmt.name)),
+                    "_",
+                    chain_model(idx+1)
+                )
+            )
+        elif isinstance(stmt, ObserveStmt):
+             return Bind(
+                Prim("log_pdf", [Literal(stmt.dist_type), Literal(stmt.observed_val)] + stmt.args),
+                "lp_" + stmt.name,
+                Bind(
+                    Score(Var("lp_" + stmt.name)),
+                    "_",
+                    chain_model(idx+1)
+                )
+            )
+        elif isinstance(stmt, LetStmt):
+            return Let(stmt.name, stmt.expr, chain_model(idx+1))
+            
+        return chain_model(idx+1)
+
+    # Return Expectation of the trace-generating and scoring program
+    return Expectation(chain_guide(0))
+
+
+
+==========================================
+FILE: vi.py
+==========================================
+from typing import Dict, Callable, List, Tuple
+
+def estimate_elbo(
+    simulate: Callable[[Dict[str, float], int], List[Tuple[Dict[str, float], float, float]]],
+    guide_params: Dict[str, float],
+    K: int = 100
+) -> float:
+    """
+    Computes ELBO = E_q [ log p - log q ]
+    Using the 'sim' output (trace, log_p, log_q) directly.
+    """
+    results = simulate(guide_params, K)
+    # results is list of (trace, log_p, log_q)
+    
+    elbo_sum = 0.0
+    for _, log_p, log_q in results:
+        elbo_sum += (log_p - log_q)
+        
+    return elbo_sum / K
+
+
+
+
+==========================================
+FILE: circle_model.prob
+==========================================
+model:
+  latent x ~ Normal(0.0, 3.0)
+  latent y ~ Normal(0.0, 3.0)
+  let r = sqrt(x*x + y*y)
+  observe z ~ Normal(r, 1.0) = 5.0
+guide:
+  latent x ~ Normal(mx, sx)
+  latent y ~ Normal(my, sy)
+
+
+
+==========================================
+FILE: coin.prob
+==========================================
+model:
+  latent z ~ Bernoulli(0.5)
+  observe x ~ Normal(z, 0.5) = 1.0
+guide:
+  latent z ~ Bernoulli(p_z)
+
+
+
+==========================================
+FILE: mixed_adev.prob
+==========================================
+model:
+  latent z ~ Bernoulli(0.5)
+  latent y ~ Normal(z, 1.0)
+  observe x ~ Normal(y, 1.0) = 3.0
+guide:
+  latent z ~ Bernoulli(p_z)
+  latent y ~ Normal(my, sy)
+
+
+
+==========================================
+FILE: demo_adev.sh
+==========================================
+#!/bin/bash
+echo "AADev Probabilistic Complier Demo"
+echo "================================="
+echo "Running Circle Model (Reparameterization Path)..."
+python3 main.py circle_model.prob --steps 200
+echo ""
+echo "Running Coin Model (Score Function Path)..."
+python3 main.py coin.prob --steps 300
+echo ""
+echo "Running Mixed Model (Combined)..."
+python3 main.py mixed_adev.prob --steps 500
+
+
+

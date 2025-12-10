@@ -1,0 +1,5 @@
+model:
+  latent z ~ Bernoulli(0.5)
+  observe x ~ Normal(z, 0.5) = 1.0
+guide:
+  latent z ~ Bernoulli(p_z)
